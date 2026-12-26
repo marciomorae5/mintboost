@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+"""Helper privilegiado restrito do MintBoost (executado via pkexec).
+
+Aceita exclusivamente ações de manutenção pré-aprovadas e parâmetros validados.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SEVEN_DAYS_SECONDS = 7 * 24 * 3600
+SYSCTL_FILE = Path("/etc/sysctl.d/99-mintboost.conf")
+
+ALLOWED_JOURNAL_AGES = {"3d", "7d", "14d", "30d"}
+ALLOWED_JOURNAL_SIZES = {"50M", "100M", "250M", "500M"}
+
+
+def emit(line: str) -> None:
+    print(line, flush=True)
+
+
+def dir_size(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                        elif entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+
+
+def noninteractive_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    env["LC_ALL"] = "C"
+    return env
+
+
+def action_clean_apt() -> tuple[bool, int, str]:
+    archives = Path("/var/cache/apt/archives")
+    before = dir_size(archives)
+    res = run_cmd(["apt-get", "clean"], env=noninteractive_env())
+    if res.returncode != 0:
+        return False, 0, res.stderr.strip() or "apt-get clean falhou"
+    after = dir_size(archives)
+    freed = max(0, before - after)
+    return True, freed, "Cache do APT limpo"
+
+
+def action_autoremove() -> tuple[bool, int, str]:
+    res = run_cmd(["apt-get", "autoremove", "--purge", "-y"], env=noninteractive_env())
+    if res.returncode != 0:
+        return False, 0, res.stderr.strip() or "apt-get autoremove falhou"
+    return True, 0, "Dependências e pacotes órfãos verificados/removidos"
+
+
+def action_purge_rc() -> tuple[bool, int, str]:
+    res = run_cmd(["dpkg", "-l"], env=noninteractive_env())
+    pkgs: list[str] = []
+    for line in res.stdout.splitlines():
+        if line.startswith("rc "):
+            parts = line.split()
+            if len(parts) >= 2 and re.match(r"^[a-z0-9][a-z0-9+\-.:]+$", parts[1]):
+                pkgs.append(parts[1])
+    if not pkgs:
+        return True, 0, "Nenhum resíduo dpkg encontrado"
+    purge = run_cmd(["dpkg", "--purge", *pkgs], env=noninteractive_env())
+    if purge.returncode != 0:
+        return False, 0, purge.stderr.strip() or "dpkg --purge falhou"
+    return True, 0, f"{len(pkgs)} pacote(s) residual(is) removido(s)"
+
+
+def _parse_journal_bytes() -> int:
+    res = run_cmd(["journalctl", "--disk-usage"], env=noninteractive_env())
+    out = res.stdout + res.stderr
+    m = re.search(r"([\d.,]+)\s*([KMGTP]?)(?:i?B)?\s", out + " ")
+    if not m:
+        return 0
+    num = float(m.group(1).replace(",", "."))
+    unit = m.group(2).upper()
+    mult = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}.get(unit, 1)
+    return int(num * mult)
+
+
+def action_vacuum_journal(params: str = "7d,100M") -> tuple[bool, int, str]:
+    if not shutil.which("journalctl"):
+        return True, 0, "journalctl não disponível"
+    age, size = "7d", "100M"
+    if "," in params:
+        p_age, p_size = params.split(",", 1)
+        if p_age in ALLOWED_JOURNAL_AGES:
+            age = p_age
+        if p_size in ALLOWED_JOURNAL_SIZES:
+            size = p_size
+    before = _parse_journal_bytes()
+    r1 = run_cmd(["journalctl", f"--vacuum-time={age}"], env=noninteractive_env())
+    r2 = run_cmd(["journalctl", f"--vacuum-size={size}"], env=noninteractive_env())
+    if r1.returncode != 0 and r2.returncode != 0:
+        return False, 0, r1.stderr.strip() or r2.stderr.strip() or "vacuum falhou"
+    after = _parse_journal_bytes()
+    freed = max(0, before - after)
+    return True, freed, f"Logs reduzidos (máx. {age} / {size})"
+
+
+def action_clean_crash() -> tuple[bool, int, str]:
+    crash_dir = Path("/var/crash")
+    if not crash_dir.exists():
+        return True, 0, "/var/crash inexistente"
+    freed = 0
+    count = 0
+    for item in crash_dir.iterdir():
+        if item.name.startswith("."):
+            continue
+        try:
+            if item.is_file() and not item.is_symlink():
+                freed += item.stat().st_size
+                item.unlink(missing_ok=True)
+                count += 1
+        except OSError:
+            continue
+    return True, freed, f"{count} relatório(s) de erro removido(s)"
+
+
+def action_clean_tmp() -> tuple[bool, int, str]:
+    tmp_dir = Path("/tmp")
+    if not tmp_dir.exists():
+        return True, 0, "/tmp inexistente"
+    now = time.time()
+    protected = (".X", ".ICE", ".XIM", ".font", "systemd-private", "dbus-", "ssh-", "mintboost")
+    freed = 0
+    count = 0
+    for entry in list(tmp_dir.iterdir()):
+        if entry.name.startswith(protected):
+            continue
+        try:
+            if entry.is_symlink():
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if (now - st.st_mtime) < SEVEN_DAYS_SECONDS:
+                continue
+            if entry.is_file(follow_symlinks=False):
+                freed += st.st_size
+                entry.unlink(missing_ok=True)
+                count += 1
+            elif entry.is_dir(follow_symlinks=False):
+                freed += dir_size(entry)
+                shutil.rmtree(entry, ignore_errors=True)
+                count += 1
+        except OSError:
+            continue
+    return True, freed, f"{count} item(ns) antigo(s) removido(s) de /tmp"
+
+
+def action_fstrim() -> tuple[bool, int, str]:
+    if not shutil.which("fstrim"):
+        return False, 0, "fstrim não encontrado"
+    res = run_cmd(["fstrim", "-av"], env=noninteractive_env())
+    if res.returncode != 0:
+        return False, 0, res.stderr.strip() or "fstrim falhou"
+    msg = "; ".join(line.strip() for line in res.stdout.splitlines() if line.strip())
+    return True, 0, msg or "TRIM concluído"
+
+
+def action_enable_fstrim_timer() -> tuple[bool, int, str]:
+    if not shutil.which("systemctl"):
+        return False, 0, "systemctl não encontrado"
+    res = run_cmd(["systemctl", "enable", "--now", "fstrim.timer"], env=noninteractive_env())
+    if res.returncode != 0:
+        return False, 0, res.stderr.strip() or "Falha ao habilitar fstrim.timer"
+    return True, 0, "fstrim.timer ativado"
+
+
+def action_drop_caches() -> tuple[bool, int, str]:
+    os.sync()
+    try:
+        Path("/proc/sys/vm/drop_caches").write_text("3\n", encoding="utf-8")
+    except OSError as exc:
+        return False, 0, f"Erro ao liberar cache: {exc}"
+    return True, 0, "Cache de páginas da RAM liberado"
+
+
+def action_set_sysctl(sw_raw: str, vfs_raw: str) -> tuple[bool, int, str]:
+    try:
+        sw = int(sw_raw)
+        vfs = int(vfs_raw)
+    except ValueError:
+        return False, 0, "Valores inválidos"
+    if not (1 <= sw <= 100) or not (10 <= vfs <= 200):
+        return False, 0, "Valores fora da faixa segura"
+    content = (
+        "# Gerenciado pelo MintBoost\n"
+        f"vm.swappiness={sw}\n"
+        f"vm.vfs_cache_pressure={vfs}\n"
+    )
+    SYSCTL_FILE.write_text(content, encoding="utf-8")
+    res = run_cmd(["sysctl", "-p", str(SYSCTL_FILE)], env=noninteractive_env())
+    if res.returncode != 0:
+        return False, 0, res.stderr.strip() or "sysctl falhou"
+    return True, 0, f"vm.swappiness={sw}, vm.vfs_cache_pressure={vfs}"
+
+
+def action_apt_upgrade() -> tuple[bool, int, str]:
+    env = noninteractive_env()
+    emit("@@INFO:Atualizando lista de pacotes (apt-get update)...")
+    u = run_cmd(["apt-get", "update"], env=env)
+    if u.returncode != 0:
+        return False, 0, u.stderr.strip() or "apt-get update falhou"
+    emit("@@INFO:Instalando atualizações disponíveis (apt-get upgrade)...")
+    g = run_cmd(["apt-get", "upgrade", "-y"], env=env)
+    if g.returncode != 0:
+        return False, 0, g.stderr.strip() or "apt-get upgrade falhou"
+    return True, 0, "Pacotes atualizados com sucesso"
+
+
+def dispatch(token: str) -> tuple[bool, int, str]:
+    if token == "clean-apt":
+        return action_clean_apt()
+    if token == "autoremove":
+        return action_autoremove()
+    if token == "purge-rc":
+        return action_purge_rc()
+    if token == "vacuum-journal":
+        return action_vacuum_journal()
+    if token.startswith("vacuum-journal="):
+        return action_vacuum_journal(token.split("=", 1)[1])
+    if token == "clean-crash":
+        return action_clean_crash()
+    if token == "clean-tmp":
+        return action_clean_tmp()
+    if token == "fstrim":
+        return action_fstrim()
+    if token == "enable-fstrim-timer":
+        return action_enable_fstrim_timer()
+    if token == "drop-caches":
+        return action_drop_caches()
+    if token == "apt-upgrade":
+        return action_apt_upgrade()
+    return False, 0, f"Ação não permitida: {token}"
+
+
+def main(argv: list[str]) -> int:
+    if os.geteuid() != 0:
+        emit("@@ERR:auth:Este helper precisa ser executado como administrador.")
+        return 1
+    if not argv:
+        emit("@@ERR:args:Nenhuma ação informada.")
+        return 2
+
+    cmd = argv[0]
+    if cmd == "batch":
+        tokens = argv[1:]
+        if not tokens:
+            emit("@@ERR:batch:Lista de ações vazia.")
+            return 2
+        any_err = False
+        for token in tokens:
+            label = token.split("=", 1)[0]
+            ok, freed, msg = dispatch(token)
+            if ok:
+                emit(f"@@OK:{label}:{freed}:{msg}")
+            else:
+                any_err = True
+                emit(f"@@ERR:{label}:{msg}")
+        return 1 if any_err else 0
+
+    if cmd == "set-sysctl":
+        if len(argv) != 3:
+            emit("@@ERR:set-sysctl:Esperado swappiness e vfs_cache_pressure.")
+            return 2
+        ok, freed, msg = action_set_sysctl(argv[1], argv[2])
+        emit(f"@@OK:set-sysctl:{freed}:{msg}" if ok else f"@@ERR:set-sysctl:{msg}")
+        return 0 if ok else 1
+
+    ok, freed, msg = dispatch(cmd)
+    label = cmd.split("=", 1)[0]
+    emit(f"@@OK:{label}:{freed}:{msg}" if ok else f"@@ERR:{label}:{msg}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

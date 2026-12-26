@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=MintBoost
+GenericName=Otimizador do Sistema
+GenericName[pt_BR]=Otimizador do Sistema
+Comment=Limpeza, otimização e manutenção completa para notebooks com Linux Mint
+Comment[pt_BR]=Limpeza, otimização e manutenção completa para notebooks com Linux Mint
+Exec=mintboost
+Icon=mintboost
+Terminal=false
+Type=Application
+Categories=System;
+Keywords=limpeza;otimização;linux mint;notebook;cache;desempenho;boost;
+StartupNotify=true
+StartupWMClass=org.mintboost.app
